@@ -1,5 +1,5 @@
 use crate::{
-    AdapterError, AppError, Point, actionability, adapter::PlatformAdapter,
+    AppError, Point, actionability, adapter::PlatformAdapter,
     commands::helpers::resolve_ref_with_context, context::CommandContext,
 };
 
@@ -8,7 +8,7 @@ pub(crate) struct PointResolveArgs<'a> {
     pub ref_id: Option<&'a str>,
     pub xy: Option<(f64, f64)>,
     pub missing_input_message: &'a str,
-    pub headed_requirement: crate::HeadedRequirement,
+    pub focuses_window: bool,
 }
 
 pub(crate) struct ResolvedPoint {
@@ -16,21 +16,16 @@ pub(crate) struct ResolvedPoint {
     pub focused: bool,
     pub source_entry: Option<crate::RefEntry>,
     pub bounds_hash: Option<u64>,
+    pub handle: Option<crate::NativeHandle>,
 }
 
 pub(crate) fn require_cursor_policy(
     context: &CommandContext,
     command: &str,
 ) -> Result<(), AppError> {
-    let policy = context.physical_input_policy();
-    if policy.allow_cursor_move {
-        return Ok(());
-    }
-    Err(AdapterError::policy_denied_for_policy(
-        format!("{command} moves the cursor and is disabled in headless mode"),
-        policy,
-    )
-    .into())
+    Ok(context
+        .physical_input_policy()
+        .require(crate::Effect::CursorMove, command)?)
 }
 
 /// Refuses a pointer gesture the session cannot deliver before any target is
@@ -64,6 +59,7 @@ pub(crate) fn resolve_point_from_ref_or_xy_with_context(
             focused: false,
             source_entry: Some(entry),
             bounds_hash: bounds.bounds_hash(),
+            handle: Some(handle),
         });
     }
     if let Some((x, y)) = args.xy {
@@ -72,6 +68,7 @@ pub(crate) fn resolve_point_from_ref_or_xy_with_context(
             focused: false,
             source_entry: None,
             bounds_hash: None,
+            handle: None,
         });
     }
     Err(AppError::invalid_input(args.missing_input_message))
@@ -87,8 +84,7 @@ pub(crate) fn focus_for_physical_input(
     if !context.physical_input_policy().allow_focus_steal {
         return Ok(false);
     }
-    crate::actions::headed_focus::focus_entry_window(entry, adapter, context, lease)?;
-    Ok(true)
+    crate::actions::headed_focus::focus_entry_window(entry, adapter, context, lease)
 }
 
 #[cfg(test)]

@@ -8,6 +8,7 @@ pub(crate) mod capabilities;
 pub(crate) mod cf_type;
 pub(crate) mod element;
 pub(crate) mod empty_text;
+pub(crate) mod grid_position;
 pub(crate) mod native_id;
 pub(crate) mod node_attr_states;
 pub(crate) mod node_attribute_decode;
@@ -21,5 +22,8 @@ pub(crate) mod node_control_states;
 pub(crate) mod node_identifiers;
 pub(crate) mod node_semantic_states;
 pub(crate) mod readonly;
+#[cfg(target_os = "macos")]
+pub(crate) mod selection_owner;
+pub(crate) mod selection_verdicts;
 pub(crate) mod text_attributes;
 pub(crate) mod text_insertion;

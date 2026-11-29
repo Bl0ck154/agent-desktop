@@ -1,6 +1,6 @@
 use agent_desktop_core::{
-    AdapterError, Deadline, LocatorEvidence, ObservationRoot, ProcessId, RefEntry, WindowInfo,
-    WindowState,
+    AdapterError, Deadline, LocatorEvidence, ObservationRoot, ProcessId, RefEntry, SnapshotSurface,
+    WindowInfo, WindowState,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -11,13 +11,6 @@ use crate::tree::properties::{ElementProperties, PropertyOutcome};
 use crate::tree::walk::walker::{
     NodeKey, TreeSource, WalkBudget, WalkOutcome, walk_from_root, walk_vocabulary,
 };
-#[cfg(target_os = "windows")]
-use crate::tree::{
-    element::UIAElement, resolve::resolve_search::enumerate_children,
-    walk::walker_source::UiaTreeSource,
-};
-#[cfg(target_os = "windows")]
-use std::ops::ControlFlow;
 
 /// The benign end-of-list pair A14-3 measured: `code() == 0` with `result()`
 /// `None`, on both build 17763 and build 26100.
@@ -25,7 +18,7 @@ pub(crate) const EXHAUSTION: UiaFailure = UiaFailure::Sentinel(ERR_NONE);
 
 /// The real enumeration fault A14-4 measured: descent against a provider whose
 /// process has gone away returns `E_FAIL` with `result()` `Some`.
-pub(crate) const E_FAIL: i32 = 0x8000_4005_u32 as i32;
+pub(crate) use crate::system::runtime::hresult::E_FAIL;
 pub(crate) const REAL_FAILURE: UiaFailure = UiaFailure::Hresult(E_FAIL);
 
 /// The nodes on which each enumeration step should fail, or answer slowly,
@@ -195,6 +188,7 @@ pub(crate) fn ref_entry(role: &str) -> RefEntry {
             value: None,
             description: None,
             native_id: None,
+            proof: agent_desktop_core::IdentityProof::Unproven,
         },
         geometry: agent_desktop_core::RefGeometry {
             bounds_space: None,
@@ -211,11 +205,13 @@ pub(crate) fn ref_entry(role: &str) -> RefEntry {
             source_window_title: None,
             source_window_bounds_hash: None,
             source_surface: agent_desktop_core::SnapshotSurface::Window,
+            renderer_accessibility_forced: false,
         },
         scope: agent_desktop_core::RefScope {
             root_ref: None,
             path_is_absolute: false,
             path: agent_desktop_core::refs::RefPath::default(),
+            chain: Default::default(),
         },
     }
 }
@@ -237,8 +233,16 @@ pub(crate) fn window() -> WindowInfo {
 }
 
 pub(crate) fn walk(fake: &FakeTree, budget: WalkBudget) -> WalkOutcome {
+    walk_on_surface(fake, SnapshotSurface::Window, budget)
+}
+
+pub(crate) fn walk_on_surface(
+    fake: &FakeTree,
+    surface: SnapshotSurface,
+    budget: WalkBudget,
+) -> WalkOutcome {
     let window = window();
-    walk_from_root(fake, &1, &ObservationRoot::Window(&window), budget)
+    walk_from_root(fake, &1, &ObservationRoot::Window(&window), surface, budget)
         .expect("the walk assembles an observation")
 }
 
@@ -246,116 +250,13 @@ pub(crate) fn walk(fake: &FakeTree, budget: WalkBudget) -> WalkOutcome {
 /// error the caller receives can be asserted.
 pub(crate) fn walk_expecting_failure(fake: &FakeTree, budget: WalkBudget) -> AdapterError {
     let window = window();
-    walk_from_root(fake, &1, &ObservationRoot::Window(&window), budget)
-        .err()
-        .expect("the walk was expected to fail")
-}
-
-#[cfg(target_os = "windows")]
-#[derive(Clone, Copy)]
-struct ScanLimits<'a> {
-    budget: &'a WalkBudget,
-    max_depth: u8,
-}
-
-/// Depth-first, index-path-tracked search for the first node whose evidence
-/// `visit` accepts, stopping there and reporting the path that reaches it.
-///
-/// Every resolver test that needs to locate one fixture node by predicate
-/// re-implemented this recursion by hand; only the predicate and the value
-/// built on a match differ between them, so both live here once. A child
-/// enumeration failure anywhere aborts the whole search, as it does in the
-/// production search this mirrors (`resolve_search::enumerate_children`
-/// propagates the error with `?`).
-#[cfg(target_os = "windows")]
-pub(crate) fn scan_subtree<T>(
-    source: &UiaTreeSource,
-    root: &UIAElement,
-    budget: &WalkBudget,
-    max_depth: u8,
-    visit: &mut impl FnMut(&[usize], ElementProperties, LocatorEvidence, u64) -> ControlFlow<T>,
-) -> Result<Option<T>, AdapterError> {
-    scan_at(
-        source,
-        root,
-        ScanLimits { budget, max_depth },
-        &mut Vec::new(),
-        visit,
+    walk_from_root(
+        fake,
+        &1,
+        &ObservationRoot::Window(&window),
+        SnapshotSurface::Window,
+        budget,
     )
-}
-
-#[cfg(target_os = "windows")]
-fn scan_at<T>(
-    source: &UiaTreeSource,
-    element: &UIAElement,
-    limits: ScanLimits<'_>,
-    prefix: &mut Vec<usize>,
-    visit: &mut impl FnMut(&[usize], ElementProperties, LocatorEvidence, u64) -> ControlFlow<T>,
-) -> Result<Option<T>, AdapterError> {
-    if prefix.len() >= limits.max_depth as usize {
-        return Ok(None);
-    }
-    let (properties, evidence, failed) = source.evidence(element);
-    if let ControlFlow::Break(value) = visit(prefix, properties, evidence, failed) {
-        return Ok(Some(value));
-    }
-    let mut ignored = false;
-    let children = enumerate_children(source, element, limits.budget, &mut ignored)?;
-    for (index, child) in children.iter().enumerate() {
-        prefix.push(index);
-        let found = scan_at(source, child, limits, prefix, visit)?;
-        prefix.pop();
-        if found.is_some() {
-            return Ok(found);
-        }
-    }
-    Ok(None)
-}
-
-/// Depth-first visit of every node in the subtree, index path included,
-/// tolerating a child-enumeration failure by simply not descending past it -
-/// the rest of the tree is still worth cataloguing.
-///
-/// The counterpart to `scan_subtree` for the tests that build a catalogue or
-/// a collection instead of stopping at a first match: `visit` decides what,
-/// if anything, to keep by closing over its own accumulator.
-#[cfg(target_os = "windows")]
-pub(crate) fn walk_all(
-    source: &UiaTreeSource,
-    root: &UIAElement,
-    budget: &WalkBudget,
-    max_depth: u8,
-    visit: &mut impl FnMut(&[usize], LocatorEvidence),
-) {
-    walk_all_at(
-        source,
-        root,
-        ScanLimits { budget, max_depth },
-        &mut Vec::new(),
-        visit,
-    );
-}
-
-#[cfg(target_os = "windows")]
-fn walk_all_at(
-    source: &UiaTreeSource,
-    element: &UIAElement,
-    limits: ScanLimits<'_>,
-    prefix: &mut Vec<usize>,
-    visit: &mut impl FnMut(&[usize], LocatorEvidence),
-) {
-    if prefix.len() >= limits.max_depth as usize {
-        return;
-    }
-    let (_, evidence, _) = source.evidence(element);
-    visit(prefix, evidence);
-    let mut ignored = false;
-    let Ok(children) = enumerate_children(source, element, limits.budget, &mut ignored) else {
-        return;
-    };
-    for (index, child) in children.iter().enumerate() {
-        prefix.push(index);
-        walk_all_at(source, child, limits, prefix, visit);
-        prefix.pop();
-    }
+    .err()
+    .expect("the walk was expected to fail")
 }

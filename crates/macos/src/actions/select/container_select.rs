@@ -1,11 +1,43 @@
 pub(crate) const SELECTED: &str = "AXSelected";
 
+/// `AXOutline` and `AXTable` make `AXSelectedRows` writable; `AXList` and
+/// `AXBrowser` columns make `AXSelectedChildren` writable; a spreadsheet
+/// grid owns its cell selection through `AXSelectedCells` and refuses the
+/// other two. Most elements publish several of these names and accept
+/// writes to only one, so each write is verified by readback.
+pub(crate) const SELECTION_ATTRIBUTES: [&str; 3] =
+    ["AXSelectedRows", "AXSelectedChildren", "AXSelectedCells"];
+
 /// Kept narrow so the settability probe never runs on generic containers.
 pub(crate) fn role_activates_by_selection(role: &str) -> bool {
     matches!(
         role,
         "row" | "treeitem" | "cell" | "listitem" | "option" | "tab"
     )
+}
+
+/// A selection write is applied asynchronously: the application answers at
+/// once and updates the attribute a moment later (Xcode's Settings sidebar
+/// reads the old row for the first read after the pane switch). The wait is
+/// bounded by the settle budget and the caller's deadline.
+pub(crate) fn settled(
+    deadline: agent_desktop_core::Deadline,
+    mut holds: impl FnMut() -> bool,
+) -> bool {
+    let settle = deadline.capped(std::time::Duration::from_millis(imp::SELECTION_SETTLE_MS));
+    loop {
+        if holds() {
+            return true;
+        }
+        if settle.is_expired() {
+            return false;
+        }
+        std::thread::sleep(
+            settle
+                .remaining()
+                .min(std::time::Duration::from_millis(imp::SELECTION_POLL_MS)),
+        );
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -29,21 +61,13 @@ fn verify_selection(
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use agent_desktop_core::{AdapterError, Deadline};
+    use agent_desktop_core::{AdapterError, Deadline, DeliveryObservation, DeliveryOutcome};
     use core_foundation::{array::CFArray, base::TCFType};
 
-    use crate::actions::chain::chain_delivery::DeliveryOutcome;
     use crate::tree::AXElement;
 
-    use super::SELECTED;
+    use super::{SELECTED, SELECTION_ATTRIBUTES};
 
-    /// `AXOutline` and `AXTable` make `AXSelectedRows` writable; `AXList` and
-    /// `AXBrowser` columns make `AXSelectedChildren` writable; a spreadsheet
-    /// grid owns its cell selection through `AXSelectedCells` and refuses the
-    /// other two. Most elements publish several of these names and accept
-    /// writes to only one, so each write is verified by readback.
-    const SELECTION_ATTRIBUTES: [&str; 3] =
-        ["AXSelectedRows", "AXSelectedChildren", "AXSelectedCells"];
     const MAX_ANCESTOR_WALK: usize = 6;
     const MAX_SELECTION_READBACK: usize = 64;
     pub(crate) const SELECTION_SETTLE_MS: u64 = 300;
@@ -71,7 +95,7 @@ mod imp {
         deadline: Deadline,
     ) -> Result<DeliveryOutcome, AdapterError> {
         if select_member_directly(element, deadline)? {
-            return Ok(DeliveryOutcome::DeliveredVerified);
+            return Ok(DeliveryOutcome::Delivered(DeliveryObservation::Verified));
         }
         if element_activates_by_selection(element, deadline) {
             return select_in_ancestor_containers(element, deadline);
@@ -93,7 +117,7 @@ mod imp {
                 return Ok(DeliveryOutcome::NotDelivered);
             };
             if select_member_in_container(&parent, element, deadline)? {
-                return Ok(DeliveryOutcome::DeliveredVerified);
+                return Ok(DeliveryOutcome::Delivered(DeliveryObservation::Verified));
             }
             container = parent;
         }
@@ -112,11 +136,11 @@ mod imp {
                 return Ok(DeliveryOutcome::NotDelivered);
             };
             if select_member_in_container(&parent, &member, deadline)? {
-                return Ok(DeliveryOutcome::DeliveredVerified);
+                return Ok(DeliveryOutcome::Delivered(DeliveryObservation::Verified));
             }
             member = parent;
             if select_member_directly(&member, deadline)? {
-                return Ok(DeliveryOutcome::DeliveredVerified);
+                return Ok(DeliveryOutcome::Delivered(DeliveryObservation::Verified));
             }
         }
         Ok(DeliveryOutcome::NotDelivered)
@@ -132,8 +156,10 @@ mod imp {
         let delivered =
             crate::actions::ax_helpers::set_ax_bool_or_err(member, SELECTED, true, deadline)?;
         super::verify_selection(delivered, || {
-            crate::tree::properties::attributes::copy_bool_attr(member, SELECTED, deadline)
-                == Some(true)
+            super::settled(deadline, || {
+                crate::tree::properties::attributes::copy_bool_attr(member, SELECTED, deadline)
+                    == Some(true)
+            })
         })
     }
 
@@ -190,37 +216,43 @@ mod imp {
             .flatten()
     }
 
-    /// A selection write is applied asynchronously. The application answers the
-    /// write at once and updates the attribute a moment later, so a single read
-    /// reports failure for a selection the user can already see, and the chain
-    /// then goes on writing selections that have nothing left to fix. The wait
-    /// is bounded, and it only runs after a write the application accepted.
     fn holds_selection(
         container: &AXElement,
         member: &AXElement,
         attribute: &str,
         deadline: Deadline,
     ) -> bool {
-        let settle_end =
-            std::time::Instant::now() + std::time::Duration::from_millis(SELECTION_SETTLE_MS);
-        loop {
-            if selection_contains(container, member, attribute, deadline) {
-                return true;
+        let targets = selection_targets(container, member, deadline);
+        super::settled(deadline, || {
+            selection_contains(container, &targets, attribute, deadline)
+        })
+    }
+
+    /// A container that selects rows reports the row around the cell that was
+    /// written, so the member and the ancestors between it and the container
+    /// all count as holding the selection.
+    fn selection_targets(
+        container: &AXElement,
+        member: &AXElement,
+        deadline: Deadline,
+    ) -> Vec<AXElement> {
+        let mut targets = vec![member.clone()];
+        for _ in 0..crate::tree::properties::selection_owner::MAX_SELECTION_OWNER_DEPTH {
+            match targets.last().and_then(|last| parent_of(last, deadline)) {
+                Some(parent)
+                    if !crate::tree::properties::capabilities::same_element(&parent, container) =>
+                {
+                    targets.push(parent)
+                }
+                _ => break,
             }
-            if deadline.is_expired() || std::time::Instant::now() >= settle_end {
-                return false;
-            }
-            std::thread::sleep(
-                deadline
-                    .remaining()
-                    .min(std::time::Duration::from_millis(SELECTION_POLL_MS)),
-            );
         }
+        targets
     }
 
     fn selection_contains(
         container: &AXElement,
-        member: &AXElement,
+        targets: &[AXElement],
         attribute: &str,
         deadline: Deadline,
     ) -> bool {
@@ -233,38 +265,16 @@ mod imp {
         .ok()
         .flatten()
         .is_some_and(|selected| {
-            selected
-                .iter()
-                .any(|entry| crate::tree::properties::capabilities::same_element(entry, member))
+            selected.iter().any(|entry| {
+                targets.iter().any(|target| {
+                    crate::tree::properties::capabilities::same_element(entry, target)
+                })
+            })
         })
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-mod imp {
-    use agent_desktop_core::{AdapterError, Deadline};
-
-    use crate::actions::chain::chain_delivery::DeliveryOutcome;
-    use crate::tree::AXElement;
-
-    pub(crate) fn select_within_container(
-        _element: &AXElement,
-        _deadline: Deadline,
-    ) -> Result<DeliveryOutcome, AdapterError> {
-        Ok(DeliveryOutcome::NotDelivered)
-    }
-
-    pub(crate) fn element_activates_by_selection(
-        _element: &AXElement,
-        _deadline: Deadline,
-    ) -> bool {
-        false
-    }
-}
-
-pub(crate) use imp::{
-    SELECTION_POLL_MS, SELECTION_SETTLE_MS, element_activates_by_selection, select_within_container,
-};
+pub(crate) use imp::{element_activates_by_selection, select_within_container};
 
 #[cfg(test)]
 mod tests {
@@ -278,6 +288,17 @@ mod tests {
         for role in ["button", "textfield", "checkbox", "group", "table"] {
             assert!(!role_activates_by_selection(role));
         }
+    }
+
+    #[test]
+    fn a_selection_that_appears_after_the_write_is_verified_and_one_that_never_does_is_not() {
+        let deadline = agent_desktop_core::Deadline::standard().unwrap();
+        let mut reads = 0;
+        assert!(super::settled(deadline, || {
+            reads += 1;
+            reads == 3
+        }));
+        assert!(!super::settled(deadline, || false));
     }
 
     #[test]

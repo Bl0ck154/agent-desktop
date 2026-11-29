@@ -5,13 +5,51 @@ use crate::{
     tree::roles::is_mutable_value_role,
 };
 
+const ELEMENT_TOKEN_TAG: &str = "token:";
+
+/// The element token a ref carries: the adapter's own bytes, which only that
+/// adapter reads. A platform that keeps only a positional path or a runtime id
+/// retains a location, not a handle, so core never treats that value as
+/// identity evidence.
+pub fn element_token(entry: &RefEntry) -> Option<&str> {
+    untagged_element_token(entry.identity.retained_object.as_deref()?)
+}
+
+/// The retained object an adapter stores for an element token it issued, so
+/// core can tell it from a retained location without reading its format.
+pub fn tagged_element_token(token: &str) -> String {
+    format!("{ELEMENT_TOKEN_TAG}{token}")
+}
+
+/// The adapter bytes of a retained object that is an element token.
+pub(crate) fn untagged_element_token(retained_object: &str) -> Option<&str> {
+    retained_object
+        .strip_prefix(ELEMENT_TOKEN_TAG)
+        .filter(|token| !token.is_empty())
+}
+
+/// The name a ref records as identity: none when the name came from another
+/// element and the ref also records a native id, because a label beside the
+/// element can change while the element stays the same; otherwise the name.
+pub(crate) fn recorded_name(
+    name: Option<String>,
+    borrowed: bool,
+    native_id: Option<&crate::ElementIdentifier>,
+) -> Option<String> {
+    let identified = native_id.is_some_and(|identifier| !identifier.value.trim().is_empty());
+    if borrowed && identified { None } else { name }
+}
+
 pub fn has_meaningful_identity(entry: &RefEntry) -> bool {
-    if entry.identity.retained_object.is_some() {
-        return true;
-    }
-    entry.identity.native_id.as_ref().is_some_and(|identifier| {
+    element_token(entry).is_some()
+        || recorded_native_id(entry).is_some()
+        || has_stable_text_identity(entry)
+}
+
+fn recorded_native_id(entry: &RefEntry) -> Option<&crate::ElementIdentifier> {
+    entry.identity.native_id.as_ref().filter(|identifier| {
         crate::tree::accname::non_blank(Some(identifier.value.as_str())).is_some()
-    }) || has_stable_text_identity(entry)
+    })
 }
 
 pub fn has_stable_text_identity(entry: &RefEntry) -> bool {
@@ -54,34 +92,41 @@ pub fn identity_match(
     actual_description: &LocatorField<String>,
     actual_identifiers: &IdentifierEvidence,
 ) -> IdentityMatch {
-    if let Some(expected) = entry.identity.retained_object.as_deref() {
+    if element_token(entry).is_some() {
         return match (
-            crate::tree::accname::non_blank(Some(expected)),
+            entry.identity.retained_object.as_deref(),
             actual_identifiers.retained_object(),
         ) {
             (Some(expected), Some(actual)) => equality_match(expected, actual),
             _ => IdentityMatch::Unknown,
         };
     }
-    if let Some(expected) = entry.identity.native_id.as_ref() {
-        let Some(expected_value) = crate::tree::accname::non_blank(Some(expected.value.as_str()))
-        else {
-            return IdentityMatch::Unknown;
-        };
-        if actual_identifiers
-            .identifiers()
-            .iter()
-            .any(|actual| actual.kind == expected.kind && actual.value == expected_value)
-        {
-            return IdentityMatch::Match;
-        }
-        if !actual_identifiers.is_complete() {
-            return IdentityMatch::Unknown;
-        }
-        return IdentityMatch::NoMatch;
+    if entry.identity.native_id.is_some() {
+        return native_id_match(entry, actual_identifiers);
     }
 
     stable_text_match(entry, actual_name, actual_value, actual_description)
+}
+
+fn native_id_match(entry: &RefEntry, actual_identifiers: &IdentifierEvidence) -> IdentityMatch {
+    let Some(expected) = entry.identity.native_id.as_ref() else {
+        return IdentityMatch::Match;
+    };
+    let Some(expected_value) = crate::tree::accname::non_blank(Some(expected.value.as_str()))
+    else {
+        return IdentityMatch::Unknown;
+    };
+    if actual_identifiers
+        .identifiers()
+        .iter()
+        .any(|actual| actual.kind == expected.kind && actual.value == expected_value)
+    {
+        return IdentityMatch::Match;
+    }
+    if !actual_identifiers.is_complete() {
+        return IdentityMatch::Unknown;
+    }
+    IdentityMatch::NoMatch
 }
 
 #[cfg(test)]
@@ -117,11 +162,11 @@ pub(crate) fn identity_matches(
 /// Whether one element's stable text carves a live identity that can refute
 /// or corroborate the stored one.
 ///
-/// Public because the Windows resolver composes it with `identity_match` to
-/// keep its AutomationId-first corroboration rule: an id that still resolves
+/// Public because the Linux resolver composes it with `identity_match` to keep
+/// its identifier-first corroboration rule: an identifier that still resolves
 /// onto a candidate whose stable text drifted must be refuted, the A7-3
 /// wrong-target shape. macOS consumes only `identity_match`, which already
-/// routes id-less entries here; Windows runs the corroboration tier itself.
+/// routes id-less entries here; Linux runs the corroboration tier itself.
 pub fn stable_text_match(
     entry: &RefEntry,
     actual_name: &LocatorField<String>,
@@ -174,7 +219,7 @@ fn match_primary_identity(
     }
 }
 
-fn equality_match(expected: &str, actual: &str) -> IdentityMatch {
+pub(crate) fn equality_match(expected: &str, actual: &str) -> IdentityMatch {
     if actual == expected {
         IdentityMatch::Match
     } else {
@@ -204,9 +249,9 @@ fn option_field(value: Option<&str>) -> LocatorField<String> {
         .unwrap_or(LocatorField::Absent)
 }
 
-fn meaningful_field(field: &LocatorField<String>) -> LocatorField<&str> {
+pub(crate) fn meaningful_field<T: AsRef<str>>(field: &LocatorField<T>) -> LocatorField<&str> {
     match field {
-        LocatorField::Known(value) => crate::tree::accname::non_blank(Some(value.as_str()))
+        LocatorField::Known(value) => crate::tree::accname::non_blank(Some(value.as_ref()))
             .map(LocatorField::Known)
             .unwrap_or(LocatorField::Absent),
         LocatorField::Absent => LocatorField::Absent,
@@ -214,10 +259,13 @@ fn meaningful_field(field: &LocatorField<String>) -> LocatorField<&str> {
     }
 }
 
-fn stable_name_field<'a>(
+/// The name an element is compared by. A value that could not be read cannot
+/// repeat the name, and capture records the name when the value is unread, so
+/// resolution compares the same name instead of refusing the element.
+pub(crate) fn stable_name_field<'a, T: AsRef<str>>(
     role: &str,
-    name: &'a LocatorField<String>,
-    value: &LocatorField<String>,
+    name: &'a LocatorField<T>,
+    value: &LocatorField<T>,
 ) -> LocatorField<&'a str> {
     let name = meaningful_field(name);
     if !is_mutable_value_role(role) {
@@ -228,8 +276,9 @@ fn stable_name_field<'a>(
     };
     match meaningful_field(value) {
         LocatorField::Known(value) if value_matches_name(Some(value), name) => LocatorField::Absent,
-        LocatorField::Known(_) | LocatorField::Absent => LocatorField::Known(name),
-        LocatorField::Unknown => LocatorField::Unknown,
+        LocatorField::Known(_) | LocatorField::Absent | LocatorField::Unknown => {
+            LocatorField::Known(name)
+        }
     }
 }
 
@@ -241,7 +290,9 @@ fn stable_value_field<'a>(role: &str, value: &'a LocatorField<String>) -> Locato
     }
 }
 
-fn stable_name<'a>(role: &str, name: Option<&'a str>, value: Option<&str>) -> Option<&'a str> {
+/// The name that identifies an element of `role`: a non-blank name, unless the
+/// role holds a mutable value and the name only repeats that value.
+pub fn stable_name<'a>(role: &str, name: Option<&'a str>, value: Option<&str>) -> Option<&'a str> {
     let name = crate::tree::accname::non_blank(name)?;
     if is_mutable_value_role(role)
         && value_matches_name(crate::tree::accname::non_blank(value), name)
